@@ -1,0 +1,252 @@
+from services.youtube_downloader import YouTubeDownloader
+from services.transcription_service import TranscriptionService
+from services.gemini_service import GeminiService
+from services.video_analyzer import VideoAnalyzer
+from services.segment_extractor import SegmentExtractor
+from services.video_processor import VideoProcessor
+from services.subtitle_renderer import SubtitleRenderer
+from typing import Dict, List, Optional, Callable
+import os
+import uuid
+from pathlib import Path
+from config import settings
+
+
+class RenderingService:
+    """Orchestrates the complete video processing pipeline"""
+    
+    def __init__(self):
+        self.downloader = YouTubeDownloader()
+        self.transcriber = TranscriptionService()
+        self.gemini = GeminiService()
+        self.analyzer = VideoAnalyzer()
+        self.extractor = SegmentExtractor()
+        self.processor = VideoProcessor()
+        self.subtitle_renderer = SubtitleRenderer()
+    
+    async def process_video(
+        self,
+        url: str,
+        num_clips: int = 5,
+        clip_duration_range: tuple = (20, 60),
+        progress_callback: Optional[Callable] = None
+    ) -> Dict:
+        """
+        Complete video processing pipeline
+        
+        Args:
+            url: YouTube video URL
+            num_clips: Number of clips to generate
+            clip_duration_range: (min, max) duration for clips
+            progress_callback: Async callback for progress updates
+            
+        Returns:
+            Dictionary with job results and clip information
+        """
+        job_id = str(uuid.uuid4())
+        
+        try:
+            # Stage 1: Download video
+            await self._update_progress(progress_callback, {
+                'stage': 'downloading',
+                'percent': 0,
+                'message': 'Downloading video from YouTube...'
+            })
+            
+            download_result = self.downloader.download_video(
+                url,
+                progress_callback=lambda p: self._sync_progress_callback(progress_callback, p)
+            )
+            
+            video_path = download_result['file_path']
+            video_title = download_result['title']
+            video_duration = download_result['duration']
+            
+            # Stage 2: Transcribe audio
+            await self._update_progress(progress_callback, {
+                'stage': 'transcribing',
+                'percent': 20,
+                'message': 'Transcribing audio...'
+            })
+            
+            transcription = self.transcriber.transcribe(
+                video_path,
+                progress_callback=lambda p: self._sync_progress_callback(progress_callback, p)
+            )
+            
+            # Stage 3: Analyze video
+            await self._update_progress(progress_callback, {
+                'stage': 'analyzing',
+                'percent': 40,
+                'message': 'Analyzing video content...'
+            })
+            
+            video_analysis = self.analyzer.analyze_video(
+                video_path,
+                progress_callback=lambda p: self._sync_progress_callback(progress_callback, p)
+            )
+            
+            # Stage 4: AI analysis
+            await self._update_progress(progress_callback, {
+                'stage': 'ai_analysis',
+                'percent': 55,
+                'message': 'AI analyzing content for viral potential...'
+            })
+            
+            ai_analysis = self.gemini.analyze_transcript(
+                transcription['full_text'],
+                video_duration,
+                progress_callback=lambda p: self._sync_progress_callback(progress_callback, p)
+            )
+            
+            # Stage 5: Extract segments
+            await self._update_progress(progress_callback, {
+                'stage': 'extracting_segments',
+                'percent': 65,
+                'message': 'Identifying best segments...'
+            })
+            
+            segments = self.extractor.extract_segments(
+                video_analysis,
+                transcription,
+                ai_analysis,
+                num_clips,
+                clip_duration_range
+            )
+            
+            # Stage 6: Process and render clips
+            await self._update_progress(progress_callback, {
+                'stage': 'rendering',
+                'percent': 70,
+                'message': f'Rendering {len(segments)} clips...'
+            })
+            
+            clips = []
+            for i, segment in enumerate(segments):
+                clip_progress_base = 70 + int((i / len(segments)) * 25)
+                
+                await self._update_progress(progress_callback, {
+                    'stage': 'rendering',
+                    'percent': clip_progress_base,
+                    'message': f'Rendering clip {i+1}/{len(segments)}...'
+                })
+                
+                clip_info = await self._render_clip(
+                    video_path,
+                    segment,
+                    transcription,
+                    video_analysis,
+                    job_id,
+                    i,
+                    progress_callback
+                )
+                
+                clips.append(clip_info)
+            
+            # Stage 7: Complete
+            await self._update_progress(progress_callback, {
+                'stage': 'completed',
+                'percent': 100,
+                'message': f'Successfully generated {len(clips)} clips!'
+            })
+            
+            return {
+                'job_id': job_id,
+                'status': 'completed',
+                'video_title': video_title,
+                'video_duration': video_duration,
+                'clips': clips,
+                'ai_analysis': ai_analysis
+            }
+            
+        except Exception as e:
+        transcription: Dict,
+        video_analysis: Dict,
+        job_id: str,
+        clip_index: int,
+        progress_callback: Optional[Callable]
+    ) -> Dict:
+        """Render a single clip with subtitles"""
+        # Create output directory
+        output_dir = Path(settings.DOWNLOAD_DIR) / job_id
+        output_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Process video (crop, convert to 9:16)
+        processed_path = str(output_dir / f"clip_{clip_index}_processed.mp4")
+        
+        self.processor.process_clip(
+            video_path,
+            processed_path,
+            segment['start'],
+            segment['end'],
+            video_analysis.get('face_detections', [])
+        )
+        
+        # Add subtitles
+        final_path = str(output_dir / f"clip_{clip_index}_final.mp4")
+        
+        # Get words for this segment
+        words = self.transcriber.get_words_at_time(
+            transcription,
+            segment['start'],
+            segment['end']
+        )
+        
+        self.subtitle_renderer.create_subtitle_video(
+            processed_path,
+            final_path,
+            words,
+            style='viral'
+        )
+        
+        # Generate thumbnail
+        thumbnail_path = str(output_dir / f"clip_{clip_index}_thumb.jpg")
+        self.processor.extract_thumbnail(
+            final_path,
+            thumbnail_path,
+            timestamp=1.0
+        )
+        
+        # Get file size
+        file_size = os.path.getsize(final_path)
+        
+        # Generate title suggestions
+        segment_text = self.transcriber.get_transcript_at_time(
+            transcription,
+            segment['start'],
+            segment['end']
+        )
+        
+        title_suggestions = self.gemini.generate_title_suggestions(segment_text)
+        
+        return {
+            'clip_id': f"{job_id}_{clip_index}",
+            'title': title_suggestions[0] if title_suggestions else f"Clip {clip_index + 1}",
+            'title_suggestions': title_suggestions,
+            'duration': segment['end'] - segment['start'],
+            'start_time': segment['start'],
+            'end_time': segment['end'],
+            'score': segment['score'],
+            'file_path': final_path,
+            'thumbnail_path': thumbnail_path,
+            'download_url': f"/api/download/{job_id}/{clip_index}",
+            'file_size': file_size
+        }
+    
+    async def _update_progress(self, callback: Optional[Callable], data: Dict):
+        """Update progress via callback"""
+        if callback:
+            await callback(data)
+    
+    def _sync_progress_callback(self, async_callback: Optional[Callable], data: Dict):
+        """Convert sync callback to async"""
+        if async_callback:
+            import asyncio
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    asyncio.create_task(async_callback(data))
+                else:
+                    loop.run_until_complete(async_callback(data))
+            except:
+                pass
